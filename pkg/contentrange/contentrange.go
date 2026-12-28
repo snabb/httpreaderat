@@ -23,7 +23,7 @@ func Parse(str string) (first, last, length int64, err error) {
 	if len(fields) == 0 {
 		return -1, -1, -1, ErrParse
 	}
-	if fields[0] != "bytes" {
+	if !strings.EqualFold(fields[0], "bytes") {
 		return -1, -1, -1, ErrUnsupportedUnit
 	}
 	if len(fields) != 2 {

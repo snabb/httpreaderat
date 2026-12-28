@@ -95,8 +95,10 @@ func (ra *HTTPReaderAt) Size() int64 {
 // are made to retrieve the rest.
 //
 // It tries to notice if the file changes by tracking the size as well as
-// Last-Modified and ETag headers between consecutive ReadAt calls. In case
-// any change is detected, ErrValidationFailed is returned.
+// Last-Modified and ETag headers between consecutive requests. In case any
+// change is detected, ErrValidationFailed is returned. A change which affects
+// none of these is not detected, and the returned data may then be a mix of
+// the old and the new contents.
 func (ra *HTTPReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	return ra.ReadAtContext(ra.req.Context(), p, off)
 }
@@ -281,7 +283,10 @@ func (ra *HTTPReaderAt) copyReq(ctx context.Context) *http.Request {
 func (ra *HTTPReaderAt) validate(resp *http.Response) (err error) {
 	m := getMeta(resp)
 
-	if ra.meta.size != m.size ||
+	// The server may report the total size in only some of the responses.
+	sizeChanged := ra.meta.size != -1 && m.size != -1 && ra.meta.size != m.size
+
+	if sizeChanged ||
 		ra.meta.lastModified != m.lastModified ||
 		ra.meta.etag != m.etag {
 		return ErrValidationFailed

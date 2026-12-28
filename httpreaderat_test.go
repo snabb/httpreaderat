@@ -531,3 +531,41 @@ func (ra *readerAtFixture) TestReadAtContext() {
 	_, err = reader.ReadAt(buf, 0)
 	ra.NoError(err)
 }
+
+func (ra *readerAtFixture) TestSizeReportedInSomeResponses() {
+	content := []byte("hello")
+	for _, sizes := range [][2]string{{"*", "5"}, {"5", "*"}} {
+		requests := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			size := sizes[min(requests, 1)]
+			requests++
+			serveCapped(content, 100, size)(w, r)
+		}))
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		ra.NoError(err)
+		reader, err := httpreaderat.New(nil, req, nil)
+		ra.Require().NoError(err)
+
+		buf := make([]byte, len(content))
+		n, err := reader.ReadAt(buf, 0)
+		ra.NoError(err)
+		ra.Equal(content, buf[:n])
+		srv.Close()
+	}
+}
+
+func (ra *readerAtFixture) TestSizeChange() {
+	content := []byte("hello")
+	size := "5"
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveCapped(content, 100, size)(w, r)
+		size = "6"
+	}))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	n, err := reader.ReadAt(make([]byte, 1), 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+}
