@@ -73,12 +73,10 @@ func Parse(str string) (first, last, length int64, err error) {
 }
 
 func parseNonNegative(field, name string) (int64, error) {
-	value, err := strconv.ParseInt(field, 10, 64)
-	if err != nil || value < 0 {
-		if err == nil {
-			err = ErrUnsupportedField
-		}
+	// ParseUint rejects signs, which ParseInt would accept.
+	value, err := strconv.ParseUint(field, 10, 63)
+	if err != nil {
 		return -1, fmt.Errorf("can't parse %s: %w", name, err)
 	}
-	return value, nil
+	return int64(value), nil
 }

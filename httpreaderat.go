@@ -45,6 +45,14 @@ var ErrNoRange = errors.New("server does not support range requests")
 // http.DefaultClient is used. The supplied http.Request is used as a
 // prototype for requests. It is copied before making the actual request.
 // It is an error to specify any other HTTP method than "GET".
+//
+// The request should not contain conditional headers such as
+// If-Modified-Since or If-Range, because they can cause the server to not
+// return the requested range. "Accept-Encoding: identity" is sent unless the
+// request already has an Accept-Encoding header. If the server applies a
+// content coding, the size and offsets refer to the encoded data, which is
+// returned as is.
+//
 // A Store can be supplied to enable fallback mechanism in case
 // the server does not support HTTP Range Requests. The caller is responsible
 // for closing the Store, also when New returns an error.
@@ -95,10 +103,11 @@ func (ra *HTTPReaderAt) Size() int64 {
 // are made to retrieve the rest.
 //
 // It tries to notice if the file changes by tracking the size as well as
-// Last-Modified and ETag headers between consecutive requests. In case any
-// change is detected, ErrValidationFailed is returned. A change which affects
-// none of these is not detected, and the returned data may then be a mix of
-// the old and the new contents.
+// Last-Modified, ETag and Content-Encoding headers between consecutive
+// requests. In case any change is detected, ErrValidationFailed is returned.
+// This is reliable only if the server provides a strong ETag. Otherwise a
+// change may go unnoticed, and the returned data may then be a mix of the old
+// and the new contents.
 func (ra *HTTPReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	return ra.ReadAtContext(ra.req.Context(), p, off)
 }
@@ -202,12 +211,20 @@ func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64) (n i
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
 	case http.StatusRequestedRangeNotSatisfiable:
-		// When the size is not known, this is the only indication of having
-		// reached the end of the file.
-		if ra.meta.size == -1 {
-			return 0, io.EOF
+		size := getMeta(resp).size
+		if ra.meta.size != -1 {
+			if size != -1 && size != ra.meta.size {
+				return 0, ErrValidationFailed
+			}
+			return 0, statusError(resp)
 		}
-		return 0, statusError(resp)
+		// When the size is not known, this is the only indication of having
+		// reached the end of the file. The server may also reject a range
+		// which is within the file.
+		if size > off {
+			return 0, statusError(resp)
+		}
+		return 0, io.EOF
 	default:
 		return 0, statusError(resp)
 	}
@@ -277,6 +294,11 @@ func (ra *HTTPReaderAt) copyReq(ctx context.Context) *http.Request {
 	if out.Header == nil {
 		out.Header = make(http.Header)
 	}
+	// Without the header any content coding is acceptable (RFC 9110, section
+	// 12.5.3) and ranges would refer to the encoded data.
+	if len(out.Header.Values("Accept-Encoding")) == 0 {
+		out.Header.Set("Accept-Encoding", "identity")
+	}
 	return out
 }
 
@@ -288,23 +310,27 @@ func (ra *HTTPReaderAt) validate(resp *http.Response) (err error) {
 
 	if sizeChanged ||
 		ra.meta.lastModified != m.lastModified ||
-		ra.meta.etag != m.etag {
+		ra.meta.etag != m.etag ||
+		ra.meta.contentEncoding != m.contentEncoding {
 		return ErrValidationFailed
 	}
 	return nil
 }
 
 type meta struct {
-	size         int64
-	lastModified string
-	etag         string
-	contentType  string
+	size            int64 // -1 if unknown
+	lastModified    string
+	etag            string
+	contentType     string
+	contentEncoding string
 }
 
 func getMeta(resp *http.Response) (meta meta) {
 	meta.lastModified = resp.Header.Get("Last-Modified")
 	meta.etag = resp.Header.Get("ETag")
 	meta.contentType = resp.Header.Get("Content-Type")
+	meta.contentEncoding = resp.Header.Get("Content-Encoding")
+	meta.size = -1
 
 	switch resp.StatusCode {
 	case http.StatusOK:

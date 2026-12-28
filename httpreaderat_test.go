@@ -569,3 +569,78 @@ func (ra *readerAtFixture) TestSizeChange() {
 	ra.Equal(0, n)
 	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
 }
+
+func (ra *readerAtFixture) TestAcceptEncoding() {
+	var got []string
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Values("Accept-Encoding")
+		serveCapped([]byte("hello"), 100, "5")(w, r)
+	}))
+
+	_, err := ra.reader()
+	ra.NoError(err)
+	ra.Equal([]string{"identity"}, got)
+
+	req, err := http.NewRequest("GET", ra.server.URL, nil)
+	ra.NoError(err)
+	req.Header.Set("Accept-Encoding", "gzip")
+	_, err = httpreaderat.New(nil, req, nil)
+	ra.NoError(err)
+	ra.Equal([]string{"gzip"}, got)
+	ra.Equal([]string{"gzip"}, req.Header.Values("Accept-Encoding"))
+}
+
+func (ra *readerAtFixture) TestContentEncodingChange() {
+	requests := 0
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests > 1 {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+		serveCapped([]byte("hello"), 100, "5")(w, r)
+	}))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	n, err := reader.ReadAt(make([]byte, 1), 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+}
+
+func (ra *readerAtFixture) TestRangeNotSatisfiable() {
+	const statusErr = "http request error: 416 Requested Range Not Satisfiable"
+	tests := []struct {
+		size         string // in the initial response
+		contentRange string // in the 416 response to a read at offset 10
+		wantErr      string
+	}{
+		{"*", "", io.EOF.Error()},
+		{"*", "bytes */10", io.EOF.Error()},
+		{"*", "bytes */11", statusErr},
+		{"1000", "", statusErr},
+		{"1000", "bytes */1000", statusErr},
+		{"1000", "bytes */5", httpreaderat.ErrValidationFailed.Error()},
+	}
+	for _, tt := range tests {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") == "bytes=0-0" {
+				serveCapped([]byte("a"), 1, tt.size)(w, r)
+				return
+			}
+			if tt.contentRange != "" {
+				w.Header().Set("Content-Range", tt.contentRange)
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		}))
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		ra.NoError(err)
+		reader, err := httpreaderat.New(nil, req, nil)
+		ra.Require().NoError(err)
+
+		n, err := reader.ReadAt(make([]byte, 5), 10)
+		ra.Equal(0, n)
+		ra.EqualError(err, tt.wantErr, "size %s, %q", tt.size, tt.contentRange)
+		srv.Close()
+	}
+}
