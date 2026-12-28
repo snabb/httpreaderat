@@ -621,6 +621,7 @@ func (ra *readerAtFixture) TestRangeNotSatisfiable() {
 		{"1000", "", statusErr},
 		{"1000", "bytes */1000", statusErr},
 		{"1000", "bytes */5", httpreaderat.ErrValidationFailed.Error()},
+		{"1000", "bytes 0-4/5", statusErr},
 	}
 	for _, tt := range tests {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -643,4 +644,31 @@ func (ra *readerAtFixture) TestRangeNotSatisfiable() {
 		ra.EqualError(err, tt.wantErr, "size %s, %q", tt.size, tt.contentRange)
 		srv.Close()
 	}
+}
+
+func (ra *readerAtFixture) TestSizeLearnedDuringRead() {
+	content := []byte("hello")
+	var sizes, ranges []string
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size := sizes[min(len(ranges), len(sizes)-1)]
+		ranges = append(ranges, r.Header.Get("Range"))
+		serveCapped(content, 3, size)(w, r)
+	}))
+
+	sizes = []string{"*", "5"}
+	reader, err := ra.reader()
+	ra.NoError(err)
+	buf := make([]byte, 8)
+	n, err := reader.ReadAt(buf, 0)
+	ra.ErrorIs(err, io.EOF)
+	ra.Equal(content, buf[:n])
+	ra.Equal([]string{"bytes=0-0", "bytes=0-7", "bytes=3-4"}, ranges)
+	ra.Equal(int64(-1), reader.Size())
+
+	sizes, ranges = []string{"*", "5", "6"}, nil
+	reader, err = ra.reader()
+	ra.NoError(err)
+	n, err = reader.ReadAt(buf, 0)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+	ra.Equal(3, n)
 }

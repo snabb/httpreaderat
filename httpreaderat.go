@@ -15,6 +15,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"strings"
 
 	"github.com/snabb/httpreaderat/pkg/contentrange"
 )
@@ -129,29 +130,27 @@ func (ra *HTTPReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) 
 		return 0, errors.New("requested range overflows int64")
 	}
 
-	var eof error
-	if ra.meta.size != -1 {
-		if off >= ra.meta.size {
-			return 0, io.EOF
-		}
-		// Clamp down the requested range because some servers return
-		// "416 Range Not Satisfiable" if trying to read past the end of the file.
-		if remaining := ra.meta.size - off; int64(len(p)) > remaining {
-			p = p[:remaining]
-			eof = io.EOF
-		}
-	}
-
 	// Servers may return only a part of the requested range (RFC 9110,
 	// section 15.3.7). Every successful readRange returns at least one byte.
+	m := ra.meta
 	for n < len(p) {
-		nn, err := ra.readRange(ctx, p[n:], off+int64(n))
+		pos := off + int64(n)
+		chunk := p[n:]
+		if m.size != -1 {
+			if pos >= m.size {
+				return n, io.EOF
+			}
+			// Clamp down the requested range because some servers return
+			// "416 Range Not Satisfiable" if trying to read past the end of the file.
+			chunk = chunk[:min(int64(len(chunk)), m.size-pos)]
+		}
+		nn, err := ra.readRange(ctx, chunk, pos, &m)
 		n += nn
 		if err != nil {
 			return n, err
 		}
 	}
-	return n, eof
+	return n, nil
 }
 
 // initialize makes a 1 byte range request to find out if the server supports
@@ -172,8 +171,7 @@ func (ra *HTTPReaderAt) initialize() error {
 		return err
 
 	case http.StatusRequestedRangeNotSatisfiable:
-		first, last, size, err := contentrange.Parse(resp.Header.Get("Content-Range"))
-		if err == nil && first == -1 && last == -1 && size == 0 {
+		if ra.meta.size == 0 {
 			return nil
 		}
 		return statusError(resp)
@@ -201,19 +199,23 @@ func (ra *HTTPReaderAt) initialize() error {
 
 // readRange makes a single range request for len(p) bytes at off. The server
 // may return fewer bytes, in which case n < len(p) with a nil error.
-func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64) (n int, err error) {
+//
+// The response is validated against m, which is local to a ReadAt call. If
+// m.size is unknown, it is set when the response reports it.
+func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64, m *meta) (n int, err error) {
 	resp, err := ra.get(ctx, off, off+int64(len(p))-1)
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
 
+	got := getMeta(resp)
+
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusPartialContent:
 	case http.StatusRequestedRangeNotSatisfiable:
-		size := getMeta(resp).size
-		if ra.meta.size != -1 {
-			if size != -1 && size != ra.meta.size {
+		if m.size != -1 {
+			if got.size != -1 && got.size != m.size {
 				return 0, ErrValidationFailed
 			}
 			return 0, statusError(resp)
@@ -221,7 +223,7 @@ func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64) (n i
 		// When the size is not known, this is the only indication of having
 		// reached the end of the file. The server may also reject a range
 		// which is within the file.
-		if size > off {
+		if got.size > off {
 			return 0, statusError(resp)
 		}
 		return 0, io.EOF
@@ -229,8 +231,11 @@ func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64) (n i
 		return 0, statusError(resp)
 	}
 
-	if err = ra.validate(resp); err != nil {
-		return 0, err
+	if m.changed(got) {
+		return 0, ErrValidationFailed
+	}
+	if m.size == -1 {
+		m.size = got.size
 	}
 	if resp.StatusCode == http.StatusOK {
 		if ra.bs == nil {
@@ -302,21 +307,6 @@ func (ra *HTTPReaderAt) copyReq(ctx context.Context) *http.Request {
 	return out
 }
 
-func (ra *HTTPReaderAt) validate(resp *http.Response) (err error) {
-	m := getMeta(resp)
-
-	// The server may report the total size in only some of the responses.
-	sizeChanged := ra.meta.size != -1 && m.size != -1 && ra.meta.size != m.size
-
-	if sizeChanged ||
-		ra.meta.lastModified != m.lastModified ||
-		ra.meta.etag != m.etag ||
-		ra.meta.contentEncoding != m.contentEncoding {
-		return ErrValidationFailed
-	}
-	return nil
-}
-
 type meta struct {
 	size            int64 // -1 if unknown
 	lastModified    string
@@ -325,20 +315,37 @@ type meta struct {
 	contentEncoding string
 }
 
+// changed reports whether m and other are known to describe different versions
+// of the file.
+func (m meta) changed(other meta) bool {
+	// The server may report the total size in only some of the responses.
+	sizeChanged := m.size != -1 && other.size != -1 && m.size != other.size
+
+	return sizeChanged ||
+		m.lastModified != other.lastModified ||
+		m.etag != other.etag ||
+		m.contentEncoding != other.contentEncoding
+}
+
 func getMeta(resp *http.Response) (meta meta) {
 	meta.lastModified = resp.Header.Get("Last-Modified")
 	meta.etag = resp.Header.Get("ETag")
 	meta.contentType = resp.Header.Get("Content-Type")
-	meta.contentEncoding = resp.Header.Get("Content-Encoding")
+	// Content codings are case-insensitive and may be on several header lines.
+	meta.contentEncoding = strings.ToLower(
+		strings.Join(resp.Header.Values("Content-Encoding"), ", "))
 	meta.size = -1
 
 	switch resp.StatusCode {
 	case http.StatusOK:
 		meta.size = resp.ContentLength
-	case http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
-		contentRange := resp.Header.Get("Content-Range")
-		if contentRange != "" {
-			_, _, meta.size, _ = contentrange.Parse(contentRange)
+	case http.StatusPartialContent:
+		_, _, meta.size, _ = contentrange.Parse(resp.Header.Get("Content-Range"))
+	case http.StatusRequestedRangeNotSatisfiable:
+		// Only the unsatisfied form ("bytes */1234") is valid in a 416 response.
+		first, _, size, _ := contentrange.Parse(resp.Header.Get("Content-Range"))
+		if first == -1 {
+			meta.size = size
 		}
 	}
 	return meta

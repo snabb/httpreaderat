@@ -5,12 +5,10 @@ import (
 	"testing"
 )
 
-func TestValidateIgnoresContentTypeChanges(t *testing.T) {
-	ra := &HTTPReaderAt{
-		meta: meta{
-			size:        5,
-			contentType: "text/plain",
-		},
+func TestChangedIgnoresContentTypeChanges(t *testing.T) {
+	m := meta{
+		size:        5,
+		contentType: "text/plain",
 	}
 
 	resp := &http.Response{
@@ -21,8 +19,8 @@ func TestValidateIgnoresContentTypeChanges(t *testing.T) {
 		},
 	}
 
-	if err := ra.validate(resp); err != nil {
-		t.Fatalf("validate() error = %v, want nil", err)
+	if m.changed(getMeta(resp)) {
+		t.Fatal("changed() = true, want false")
 	}
 }
 
@@ -49,5 +47,28 @@ func TestGetMetaFromStatusOK(t *testing.T) {
 	}
 	if got.etag != `"v1"` {
 		t.Fatalf("etag = %q, want %q", got.etag, `"v1"`)
+	}
+}
+
+func TestChangedContentEncoding(t *testing.T) {
+	tests := []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"gzip"}, []string{"GZIP"}, false},
+		{[]string{"gzip, br"}, []string{"gzip", "br"}, false},
+		{[]string{"gzip"}, []string{"gzip", "br"}, true},
+		{nil, []string{"gzip"}, true},
+	}
+	encoded := func(enc []string) meta {
+		return getMeta(&http.Response{
+			StatusCode: http.StatusPartialContent,
+			Header:     http.Header{"Content-Encoding": enc},
+		})
+	}
+	for _, tt := range tests {
+		if got := encoded(tt.a).changed(encoded(tt.b)); got != tt.want {
+			t.Errorf("%q and %q: changed() = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
 	}
 }
