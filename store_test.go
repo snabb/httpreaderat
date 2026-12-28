@@ -11,8 +11,8 @@ import (
 func TestStoreMemory(t *testing.T) {
 	s := NewStoreMemory()
 
-	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || err != nil {
-		t.Fatalf("empty ReadAt = (%d, %v), want (0, nil)", n, err)
+	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+		t.Fatalf("unfilled ReadAt = (%d, %v), want (0, %v)", n, err, ErrStoreNoData)
 	}
 
 	n, err := s.ReadFrom(bytes.NewBufferString("hello world"))
@@ -46,8 +46,8 @@ func TestStoreMemory(t *testing.T) {
 func TestStoreFile(t *testing.T) {
 	s := NewStoreFile()
 
-	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || err != nil {
-		t.Fatalf("empty ReadAt = (%d, %v), want (0, nil)", n, err)
+	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+		t.Fatalf("unfilled ReadAt = (%d, %v), want (0, %v)", n, err, ErrStoreNoData)
 	}
 
 	n, err := s.ReadFrom(bytes.NewBufferString("abcdef"))
@@ -160,6 +160,34 @@ func TestLimitedStoreFallsBackToSecondary(t *testing.T) {
 	}
 }
 
+func TestLimitedStoreSecondaryFails(t *testing.T) {
+	primary := NewStoreMemory()
+	s := NewLimitedStore(primary, 4, NewLimitedStore(NewStoreFile(), 8, nil))
+
+	if _, err := s.ReadFrom(bytes.NewBufferString("hello world")); !errors.Is(err, ErrStoreLimit) {
+		t.Fatalf("ReadFrom() error = %v, want %v", err, ErrStoreLimit)
+	}
+	if got := primary.Size(); got != 0 {
+		t.Fatalf("primary Size() = %d, want 0", got)
+	}
+
+	// The store can be filled again after a failure.
+	if _, err := s.ReadFrom(bytes.NewBufferString("hello")); err != nil {
+		t.Fatalf("ReadFrom() error = %v", err)
+	}
+	buf := make([]byte, 5)
+	if n, err := s.ReadAt(buf, 0); err != nil || string(buf[:n]) != "hello" {
+		t.Fatalf("ReadAt() = (%q, %v), want (%q, nil)", buf[:n], err, "hello")
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, err := s.ReadAt(buf, 0); !errors.Is(err, ErrStoreNoData) {
+		t.Fatalf("ReadAt() after Close error = %v, want %v", err, ErrStoreNoData)
+	}
+}
+
 func TestNewDefaultStore(t *testing.T) {
 	s := NewDefaultStore()
 	defer s.Close()
@@ -179,5 +207,19 @@ func TestNewDefaultStore(t *testing.T) {
 	}
 	if nn != 3 || string(buf) != "abc" {
 		t.Fatalf("ReadAt() = (%d, %q), want (3, %q)", nn, string(buf), "abc")
+	}
+}
+
+func TestStoreReadAtAfterClose(t *testing.T) {
+	for _, s := range []Store{NewStoreMemory(), NewStoreFile(), NewDefaultStore()} {
+		if _, err := s.ReadFrom(bytes.NewBufferString("abc")); err != nil {
+			t.Fatalf("%T: ReadFrom() error = %v", s, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("%T: Close() error = %v", s, err)
+		}
+		if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+			t.Fatalf("%T: ReadAt() = (%d, %v), want (0, %v)", s, n, err, ErrStoreNoData)
+		}
 	}
 }

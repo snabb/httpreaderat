@@ -6,16 +6,20 @@ package main
 import (
 	"archive/zip"
 	"fmt"
-	"github.com/avvmoto/buf-readerat"
-	"github.com/snabb/httpreaderat"
 	"io"
 	"net/http"
 	"os"
+
+	"github.com/avvmoto/buf-readerat"
+	"github.com/snabb/httpreaderat"
 )
 
-func catZipFile(url, fileName string) (err error) {
+func catZipFile(url, fileName string) error {
 	// create http.Request
-	req, _ := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
 
 	// a backing store in case the server does not support range requests
 	bs := httpreaderat.NewDefaultStore()
@@ -42,9 +46,9 @@ func catZipFile(url, fileName string) (err error) {
 			if err != nil {
 				return err
 			}
-			io.Copy(os.Stdout, fr)
-			fr.Close()
-			return nil
+			defer fr.Close()
+			_, err = io.Copy(os.Stdout, fr)
+			return err
 		}
 	}
 	return os.ErrNotExist
@@ -57,5 +61,6 @@ func main() {
 
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }

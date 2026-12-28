@@ -31,6 +31,56 @@ func TestParse(t *testing.T) {
 			wantErr:    false,
 		},
 		{
+			name: "mixed case unit",
+			args: args{
+				str: "Bytes 42-1233/1234",
+			},
+			wantFirst:  42,
+			wantLast:   1233,
+			wantLength: 1234,
+			wantErr:    false,
+		},
+		{
+			name: "signed first",
+			args: args{
+				str: "bytes +0-4/5",
+			},
+			wantFirst:  -1,
+			wantLast:   -1,
+			wantLength: -1,
+			wantErr:    true,
+		},
+		{
+			name: "signed last",
+			args: args{
+				str: "bytes 0-+4/5",
+			},
+			wantFirst:  -1,
+			wantLast:   -1,
+			wantLength: -1,
+			wantErr:    true,
+		},
+		{
+			name: "signed length",
+			args: args{
+				str: "bytes 0-4/+5",
+			},
+			wantFirst:  -1,
+			wantLast:   -1,
+			wantLength: -1,
+			wantErr:    true,
+		},
+		{
+			name: "overflow",
+			args: args{
+				str: "bytes 0-4/9223372036854775808",
+			},
+			wantFirst:  -1,
+			wantLast:   -1,
+			wantLength: -1,
+			wantErr:    true,
+		},
+		{
 			name: "size unknown",
 			args: args{
 				str: "bytes 42-1233/*",

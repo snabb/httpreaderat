@@ -2,6 +2,8 @@ package httpreaderat_test
 
 import (
 	"archive/zip"
+	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +11,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/snabb/httpreaderat"
 	"github.com/stretchr/testify/suite"
@@ -177,7 +180,7 @@ func (ra *readerAtFixture) TestShortResponseReturnsPartialCount() {
 	buf := make([]byte, 2)
 	n, err := reader.ReadAt(buf, 1)
 	ra.Equal(1, n)
-	ra.ErrorIs(err, io.EOF)
+	ra.ErrorIs(err, io.ErrUnexpectedEOF)
 	ra.Equal("b", string(buf[:n]))
 }
 
@@ -418,4 +421,254 @@ func (ra *readerAtFixture) TestFallbackStoreWhenRangeNotSupported() {
 	ra.NoError(err)
 	ra.Equal(len(content), n)
 	ra.Equal(content, buf)
+}
+
+// serveCapped serves content in ranges of at most limit bytes. The total size
+// is reported as size, which can be "*".
+func serveCapped(content []byte, limit int, size string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var first, last int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &first, &last); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if first >= len(content) {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		last = min(last, first+limit-1, len(content)-1)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%s", first, last, size))
+		w.WriteHeader(http.StatusPartialContent)
+		w.Write(content[first : last+1])
+	}
+}
+
+func (ra *readerAtFixture) TestShortRangeIsContinued() {
+	content := []byte("hello world")
+	ra.server = httptest.NewServer(serveCapped(content, 3, "11"))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	got, err := io.ReadAll(io.NewSectionReader(reader, 0, reader.Size()))
+	ra.NoError(err)
+	ra.Equal(content, got)
+
+	buf := make([]byte, 10)
+	n, err := reader.ReadAt(buf, 4)
+	ra.ErrorIs(err, io.EOF)
+	ra.Equal("o world", string(buf[:n]))
+}
+
+func (ra *readerAtFixture) TestUnknownSize() {
+	content := []byte("hello world")
+	ra.server = httptest.NewServer(serveCapped(content, 100, "*"))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+	ra.Equal(int64(-1), reader.Size())
+
+	buf := make([]byte, 5)
+	n, err := reader.ReadAt(buf, 6)
+	ra.NoError(err)
+	ra.Equal("world", string(buf[:n]))
+
+	n, err = reader.ReadAt(buf, 8)
+	ra.ErrorIs(err, io.EOF)
+	ra.Equal("rld", string(buf[:n]))
+
+	n, err = reader.ReadAt(buf, 11)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, io.EOF)
+}
+
+func (ra *readerAtFixture) TestEmptyFileStatusOK() {
+	// http.ServeContent ignores the Range header if the file is empty.
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "file.zip", time.Time{}, bytes.NewReader(nil))
+	}))
+	ra.checkEmptyFile(nil)
+	ra.checkEmptyFile(httpreaderat.NewStoreMemory())
+}
+
+func (ra *readerAtFixture) TestEmptyFileChunkedFallback() {
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+	}))
+	ra.checkEmptyFile(httpreaderat.NewStoreMemory())
+}
+
+func (ra *readerAtFixture) checkEmptyFile(bs httpreaderat.Store) {
+	req, err := http.NewRequest("GET", ra.server.URL, nil)
+	ra.NoError(err)
+	reader, err := httpreaderat.New(nil, req, bs)
+	ra.Require().NoError(err)
+	ra.Equal(int64(0), reader.Size())
+
+	n, err := reader.ReadAt(make([]byte, 1), 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, io.EOF)
+}
+
+func (ra *readerAtFixture) TestReadAtContext() {
+	content := []byte("hello")
+	ra.server = httptest.NewServer(serveCapped(content, 100, "5"))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	buf := make([]byte, 5)
+	n, err := reader.ReadAtContext(ctx, buf, 0)
+	ra.NoError(err)
+	ra.Equal(content, buf[:n])
+
+	cancel()
+	n, err = reader.ReadAtContext(ctx, buf, 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, context.Canceled)
+
+	_, err = reader.ReadAt(buf, 0)
+	ra.NoError(err)
+}
+
+func (ra *readerAtFixture) TestSizeReportedInSomeResponses() {
+	content := []byte("hello")
+	for _, sizes := range [][2]string{{"*", "5"}, {"5", "*"}} {
+		requests := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			size := sizes[min(requests, 1)]
+			requests++
+			serveCapped(content, 100, size)(w, r)
+		}))
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		ra.NoError(err)
+		reader, err := httpreaderat.New(nil, req, nil)
+		ra.Require().NoError(err)
+
+		buf := make([]byte, len(content))
+		n, err := reader.ReadAt(buf, 0)
+		ra.NoError(err)
+		ra.Equal(content, buf[:n])
+		srv.Close()
+	}
+}
+
+func (ra *readerAtFixture) TestSizeChange() {
+	content := []byte("hello")
+	size := "5"
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveCapped(content, 100, size)(w, r)
+		size = "6"
+	}))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	n, err := reader.ReadAt(make([]byte, 1), 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+}
+
+func (ra *readerAtFixture) TestAcceptEncoding() {
+	var got []string
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Values("Accept-Encoding")
+		serveCapped([]byte("hello"), 100, "5")(w, r)
+	}))
+
+	_, err := ra.reader()
+	ra.NoError(err)
+	ra.Equal([]string{"identity"}, got)
+
+	req, err := http.NewRequest("GET", ra.server.URL, nil)
+	ra.NoError(err)
+	req.Header.Set("Accept-Encoding", "gzip")
+	_, err = httpreaderat.New(nil, req, nil)
+	ra.NoError(err)
+	ra.Equal([]string{"gzip"}, got)
+	ra.Equal([]string{"gzip"}, req.Header.Values("Accept-Encoding"))
+}
+
+func (ra *readerAtFixture) TestContentEncodingChange() {
+	requests := 0
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if requests > 1 {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
+		serveCapped([]byte("hello"), 100, "5")(w, r)
+	}))
+
+	reader, err := ra.reader()
+	ra.NoError(err)
+
+	n, err := reader.ReadAt(make([]byte, 1), 0)
+	ra.Equal(0, n)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+}
+
+func (ra *readerAtFixture) TestRangeNotSatisfiable() {
+	const statusErr = "http request error: 416 Requested Range Not Satisfiable"
+	tests := []struct {
+		size         string // in the initial response
+		contentRange string // in the 416 response to a read at offset 10
+		wantErr      string
+	}{
+		{"*", "", io.EOF.Error()},
+		{"*", "bytes */10", io.EOF.Error()},
+		{"*", "bytes */11", statusErr},
+		{"1000", "", statusErr},
+		{"1000", "bytes */1000", statusErr},
+		{"1000", "bytes */5", httpreaderat.ErrValidationFailed.Error()},
+		{"1000", "bytes 0-4/5", statusErr},
+	}
+	for _, tt := range tests {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") == "bytes=0-0" {
+				serveCapped([]byte("a"), 1, tt.size)(w, r)
+				return
+			}
+			if tt.contentRange != "" {
+				w.Header().Set("Content-Range", tt.contentRange)
+			}
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		}))
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		ra.NoError(err)
+		reader, err := httpreaderat.New(nil, req, nil)
+		ra.Require().NoError(err)
+
+		n, err := reader.ReadAt(make([]byte, 5), 10)
+		ra.Equal(0, n)
+		ra.EqualError(err, tt.wantErr, "size %s, %q", tt.size, tt.contentRange)
+		srv.Close()
+	}
+}
+
+func (ra *readerAtFixture) TestSizeLearnedDuringRead() {
+	content := []byte("hello")
+	var sizes, ranges []string
+	ra.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		size := sizes[min(len(ranges), len(sizes)-1)]
+		ranges = append(ranges, r.Header.Get("Range"))
+		serveCapped(content, 3, size)(w, r)
+	}))
+
+	sizes = []string{"*", "5"}
+	reader, err := ra.reader()
+	ra.NoError(err)
+	buf := make([]byte, 8)
+	n, err := reader.ReadAt(buf, 0)
+	ra.ErrorIs(err, io.EOF)
+	ra.Equal(content, buf[:n])
+	ra.Equal([]string{"bytes=0-0", "bytes=0-7", "bytes=3-4"}, ranges)
+	ra.Equal(int64(-1), reader.Size())
+
+	sizes, ranges = []string{"*", "5", "6"}, nil
+	reader, err = ra.reader()
+	ra.NoError(err)
+	n, err = reader.ReadAt(buf, 0)
+	ra.ErrorIs(err, httpreaderat.ErrValidationFailed)
+	ra.Equal(3, n)
 }

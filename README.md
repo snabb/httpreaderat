@@ -11,10 +11,23 @@ It can be used for example with "archive/zip" package in Go standard
 library. Together they can be used to access remote (HTTP accessible)
 ZIP archives without needing to download the whole archive file.
 
-HTTP Range Requests (see [RFC 7233](https://tools.ietf.org/html/rfc7233))
+HTTP Range Requests (see [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110#name-range-requests))
 are used to retrieve the requested byte range. There is an optional fallback
 mechanism which can be used to download the whole file and buffer it locally
-if the server does not support Range Requests.
+if the server does not support Range Requests. To enable it, pass a Store to
+New() and close the Store when it is no longer needed:
+
+```Go
+bs := httpreaderat.NewDefaultStore()
+defer bs.Close()
+
+htrdr, err := httpreaderat.New(nil, req, bs)
+```
+
+The default Store buffers up to 1 MB in memory and larger files up to 1 GB in
+a temporary file.
+
+Use ReadAtContext() to set a timeout or cancel an individual read.
 
 When using this package with "archive/zip", it is a good idea to also use
 "[github.com/avvmoto/buf-readerat](https://github.com/avvmoto/buf-readerat)"
@@ -38,13 +51,17 @@ package main
 import (
 	"archive/zip"
 	"fmt"
+	"net/http"
+
 	"github.com/avvmoto/buf-readerat"
 	"github.com/snabb/httpreaderat"
-	"net/http"
 )
 
 func main() {
-	req, _ := http.NewRequest("GET", "https://dl.google.com/go/go1.10.windows-amd64.zip", nil)
+	req, err := http.NewRequest("GET", "https://dl.google.com/go/go1.10.windows-amd64.zip", nil)
+	if err != nil {
+		panic(err)
+	}
 
 	htrdr, err := httpreaderat.New(nil, req, nil)
 	if err != nil {

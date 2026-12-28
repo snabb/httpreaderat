@@ -1,3 +1,4 @@
+// Package contentrange parses HTTP Content-Range headers (see RFC 9110).
 package contentrange
 
 import (
@@ -7,19 +8,22 @@ import (
 	"strings"
 )
 
+// Errors returned by Parse. They may be wrapped.
 var (
 	ErrParse            = errors.New("content-range parse error")
 	ErrUnsupportedUnit  = errors.New("unsupported unit")
 	ErrUnsupportedField = errors.New("unsupported field")
 )
 
-// Parse parses the contents of a Content-Range header.
+// Parse parses the contents of a Content-Range header. Only the "bytes" unit
+// is supported. For an unsatisfied range ("bytes */1234"), first and last are
+// -1. If the complete length is unknown ("bytes 0-9/*"), length is -1.
 func Parse(str string) (first, last, length int64, err error) {
 	fields := strings.Fields(str)
 	if len(fields) == 0 {
 		return -1, -1, -1, ErrParse
 	}
-	if fields[0] != "bytes" {
+	if !strings.EqualFold(fields[0], "bytes") {
 		return -1, -1, -1, ErrUnsupportedUnit
 	}
 	if len(fields) != 2 {
@@ -69,12 +73,10 @@ func Parse(str string) (first, last, length int64, err error) {
 }
 
 func parseNonNegative(field, name string) (int64, error) {
-	value, err := strconv.ParseInt(field, 10, 64)
-	if err != nil || value < 0 {
-		if err == nil {
-			err = ErrUnsupportedField
-		}
+	// ParseUint rejects signs, which ParseInt would accept.
+	value, err := strconv.ParseUint(field, 10, 63)
+	if err != nil {
 		return -1, fmt.Errorf("can't parse %s: %w", name, err)
 	}
-	return value, nil
+	return int64(value), nil
 }
