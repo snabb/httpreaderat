@@ -13,7 +13,8 @@ import (
 // it is no longer needed. A Store can be reused by filling it with new
 // data. ReadFrom is not safe to be called concurrently. ReadAt is safe
 // for concurrent use. ReadAt must return an error if the Store has not been
-// filled or it has been closed.
+// filled or it has been closed. If ReadFrom fails, the contents of the Store
+// are undefined until it is filled again.
 type Store interface {
 	io.ReaderFrom
 	io.ReaderAt

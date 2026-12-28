@@ -103,12 +103,13 @@ func (ra *HTTPReaderAt) Size() int64 {
 // If the server returns a shorter range than requested, additional requests
 // are made to retrieve the rest.
 //
-// It tries to notice if the file changes by tracking the size as well as
-// Last-Modified, ETag and Content-Encoding headers between consecutive
-// requests. In case any change is detected, ErrValidationFailed is returned.
-// This is reliable only if the server provides a strong ETag. Otherwise a
-// change may go unnoticed, and the returned data may then be a mix of the old
-// and the new contents.
+// It tries to notice if the file changes by comparing the size as well as
+// Last-Modified, ETag and Content-Encoding headers of each response to those
+// received in New. A size first reported during a ReadAt call is used for the
+// rest of that call. In case any change is detected, ErrValidationFailed is
+// returned. This is reliable only if the server provides a strong ETag.
+// Otherwise a change may go unnoticed, and the returned data may then be a mix
+// of the old and the new contents.
 func (ra *HTTPReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
 	return ra.ReadAtContext(ra.req.Context(), p, off)
 }
