@@ -11,8 +11,8 @@ import (
 func TestStoreMemory(t *testing.T) {
 	s := NewStoreMemory()
 
-	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || err != nil {
-		t.Fatalf("empty ReadAt = (%d, %v), want (0, nil)", n, err)
+	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+		t.Fatalf("unfilled ReadAt = (%d, %v), want (0, %v)", n, err, ErrStoreNoData)
 	}
 
 	n, err := s.ReadFrom(bytes.NewBufferString("hello world"))
@@ -46,8 +46,8 @@ func TestStoreMemory(t *testing.T) {
 func TestStoreFile(t *testing.T) {
 	s := NewStoreFile()
 
-	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || err != nil {
-		t.Fatalf("empty ReadAt = (%d, %v), want (0, nil)", n, err)
+	if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+		t.Fatalf("unfilled ReadAt = (%d, %v), want (0, %v)", n, err, ErrStoreNoData)
 	}
 
 	n, err := s.ReadFrom(bytes.NewBufferString("abcdef"))
@@ -179,5 +179,19 @@ func TestNewDefaultStore(t *testing.T) {
 	}
 	if nn != 3 || string(buf) != "abc" {
 		t.Fatalf("ReadAt() = (%d, %q), want (3, %q)", nn, string(buf), "abc")
+	}
+}
+
+func TestStoreReadAtAfterClose(t *testing.T) {
+	for _, s := range []Store{NewStoreMemory(), NewStoreFile(), NewDefaultStore()} {
+		if _, err := s.ReadFrom(bytes.NewBufferString("abc")); err != nil {
+			t.Fatalf("%T: ReadFrom() error = %v", s, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("%T: Close() error = %v", s, err)
+		}
+		if n, err := s.ReadAt(make([]byte, 1), 0); n != 0 || !errors.Is(err, ErrStoreNoData) {
+			t.Fatalf("%T: ReadAt() = (%d, %v), want (0, %v)", s, n, err, ErrStoreNoData)
+		}
 	}
 }

@@ -1,3 +1,4 @@
+// Package contentrange parses HTTP Content-Range headers (see RFC 9110).
 package contentrange
 
 import (
@@ -7,13 +8,16 @@ import (
 	"strings"
 )
 
+// Errors returned by Parse. They may be wrapped.
 var (
 	ErrParse            = errors.New("content-range parse error")
 	ErrUnsupportedUnit  = errors.New("unsupported unit")
 	ErrUnsupportedField = errors.New("unsupported field")
 )
 
-// Parse parses the contents of a Content-Range header.
+// Parse parses the contents of a Content-Range header. Only the "bytes" unit
+// is supported. For an unsatisfied range ("bytes */1234"), first and last are
+// -1. If the complete length is unknown ("bytes 0-9/*"), length is -1.
 func Parse(str string) (first, last, length int64, err error) {
 	fields := strings.Fields(str)
 	if len(fields) == 0 {

@@ -4,11 +4,12 @@
 // library. Together they can be used to access remote (HTTP accessible)
 // ZIP archives without needing to download the whole archive file.
 //
-// HTTP Range Requests (see RFC 7233) are used to retrieve the requested
+// HTTP Range Requests (see RFC 9110) are used to retrieve the requested
 // byte range.
 package httpreaderat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -45,7 +46,8 @@ var ErrNoRange = errors.New("server does not support range requests")
 // prototype for requests. It is copied before making the actual request.
 // It is an error to specify any other HTTP method than "GET".
 // A Store can be supplied to enable fallback mechanism in case
-// the server does not support HTTP Range Requests.
+// the server does not support HTTP Range Requests. The caller is responsible
+// for closing the Store, also when New returns an error.
 func New(client *http.Client, req *http.Request, bs Store) (ra *HTTPReaderAt, err error) {
 	if req == nil {
 		return nil, errors.New("nil HTTP request")
@@ -61,10 +63,7 @@ func New(client *http.Client, req *http.Request, bs Store) (ra *HTTPReaderAt, er
 		req:    req,
 		bs:     bs,
 	}
-	// Make 1 byte Range Request to see if they are supported or not.
-	// Also stores the file metadata for later use.
-	_, err = ra.readAt(make([]byte, 1), 0, true)
-	if err != nil {
+	if err = ra.initialize(); err != nil {
 		return nil, err
 	}
 	return ra, nil
@@ -80,109 +79,152 @@ func (ra *HTTPReaderAt) LastModified() string {
 	return ra.meta.lastModified
 }
 
-// Size returns the size of the file.
+// Size returns the size of the file, or -1 if the server supports range
+// requests but does not report the total size.
 func (ra *HTTPReaderAt) Size() int64 {
 	return ra.meta.size
 }
 
-// ReadAt reads len(b) bytes from the remote file starting at byte offset
+// ReadAt reads len(p) bytes from the remote file starting at byte offset
 // off. It returns the number of bytes read and the error, if any. ReadAt
-// always returns a non-nil error when n < len(b). At end of file, that
-// error is io.EOF. It is safe for concurrent use.
+// always returns a non-nil error when n < len(p). At end of file, that
+// error is io.EOF. If a response ends prematurely, it is
+// io.ErrUnexpectedEOF. It is safe for concurrent use.
+//
+// If the server returns a shorter range than requested, additional requests
+// are made to retrieve the rest.
 //
 // It tries to notice if the file changes by tracking the size as well as
 // Last-Modified and ETag headers between consecutive ReadAt calls. In case
 // any change is detected, ErrValidationFailed is returned.
 func (ra *HTTPReaderAt) ReadAt(p []byte, off int64) (n int, err error) {
-	return ra.readAt(p, off, false)
+	return ra.ReadAtContext(ra.req.Context(), p, off)
 }
 
-func (ra *HTTPReaderAt) readAt(p []byte, off int64, initialize bool) (int, error) {
+// ReadAtContext is like ReadAt but uses ctx for the HTTP requests instead of
+// the context of the http.Request passed to New. ctx has no effect when
+// reading from the fallback Store.
+func (ra *HTTPReaderAt) ReadAtContext(ctx context.Context, p []byte, off int64) (n int, err error) {
 	if off < 0 {
 		return 0, errors.New("negative offset")
 	}
 	if ra.usebs {
 		return ra.bs.ReadAt(p, off)
 	}
-	// fmt.Printf("readat off=%d len=%d\n", off, len(p))
 	if len(p) == 0 {
 		return 0, nil
 	}
 	if off > math.MaxInt64-int64(len(p))+1 {
 		return 0, errors.New("requested range overflows int64")
 	}
-	req := ra.copyReq()
 
-	reqFirst := off
-	reqLast := off + int64(len(p)) - 1
-
-	var returnErr error
-	if !initialize && ra.meta.size != -1 && reqLast > ra.meta.size-1 {
-		// Clamp down the requested range because some servers return
-		// "416 Range Not Satisfiable" if trying to read past the end of the file.
-		reqLast = ra.meta.size - 1
-		returnErr = io.EOF
-		if reqLast < reqFirst {
+	var eof error
+	if ra.meta.size != -1 {
+		if off >= ra.meta.size {
 			return 0, io.EOF
 		}
-		p = p[:reqLast-reqFirst+1]
+		// Clamp down the requested range because some servers return
+		// "416 Range Not Satisfiable" if trying to read past the end of the file.
+		if remaining := ra.meta.size - off; int64(len(p)) > remaining {
+			p = p[:remaining]
+			eof = io.EOF
+		}
 	}
 
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", reqFirst, reqLast))
+	// Servers may return only a part of the requested range (RFC 9110,
+	// section 15.3.7). Every successful readRange returns at least one byte.
+	for n < len(p) {
+		nn, err := ra.readRange(ctx, p[n:], off+int64(n))
+		n += nn
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, eof
+}
 
-	resp, err := ra.client.Do(req)
+// initialize makes a 1 byte range request to find out if the server supports
+// them and stores the file metadata. If ranges are not supported, the file is
+// buffered to the Store. It is not safe for concurrent use.
+func (ra *HTTPReaderAt) initialize() error {
+	resp, err := ra.get(ra.req.Context(), 0, 0)
 	if err != nil {
-		return 0, fmt.Errorf("http request: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
-	if initialize && resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		first, last, size, parseErr := contentrange.Parse(resp.Header.Get("Content-Range"))
-		if parseErr == nil && first == -1 && last == -1 && size == 0 {
-			ra.meta = getMeta(resp)
-			return 0, nil
-		}
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return 0, fmt.Errorf("http request error: %s", resp.Status)
-	}
+	ra.meta = getMeta(resp)
 
-	if initialize {
-		ra.meta = getMeta(resp)
-	} else {
-		err = ra.validate(resp)
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		_, err = readPartial(resp, make([]byte, 1), 0)
+		return err
+
+	case http.StatusRequestedRangeNotSatisfiable:
+		first, last, size, err := contentrange.Parse(resp.Header.Get("Content-Range"))
+		if err == nil && first == -1 && last == -1 && size == 0 {
+			return nil
+		}
+		return statusError(resp)
+
+	case http.StatusOK:
+		// No range of an empty file is satisfiable, so some servers ignore
+		// the Range header for them even if they support range requests.
+		if resp.ContentLength == 0 {
+			return nil
+		}
+		if ra.bs == nil {
+			return ErrNoRange
+		}
+		ra.meta.size, err = ra.bs.ReadFrom(resp.Body)
 		if err != nil {
-			return 0, err
+			return err
 		}
+		ra.usebs = true
+		return nil
+
+	default:
+		return statusError(resp)
+	}
+}
+
+// readRange makes a single range request for len(p) bytes at off. The server
+// may return fewer bytes, in which case n < len(p) with a nil error.
+func (ra *HTTPReaderAt) readRange(ctx context.Context, p []byte, off int64) (n int, err error) {
+	resp, err := ra.get(ctx, off, off+int64(len(p))-1)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusPartialContent:
+	case http.StatusRequestedRangeNotSatisfiable:
+		// When the size is not known, this is the only indication of having
+		// reached the end of the file.
+		if ra.meta.size == -1 {
+			return 0, io.EOF
+		}
+		return 0, statusError(resp)
+	default:
+		return 0, statusError(resp)
 	}
 
+	if err = ra.validate(resp); err != nil {
+		return 0, err
+	}
 	if resp.StatusCode == http.StatusOK {
 		if ra.bs == nil {
 			return 0, ErrNoRange
 		}
-		if !initialize {
-			return 0, errors.New("server suddenly stopped supporting range requests")
-		}
-		// The following code path is not thread safe.
-		// We end up here only from New
-		// (initialize == true) and at that point concurrency
-		// is not possible.
-
-		ra.usebs = true
-		size, err := ra.bs.ReadFrom(resp.Body)
-		if resp.ContentLength != -1 && resp.ContentLength != size {
-			// meta size does not match body size, should we care? XXX
-		}
-		if resp.ContentLength == -1 {
-			ra.meta.size = size
-		}
-
-		if err != nil {
-			return int(size), err
-		}
-		return ra.bs.ReadAt(p, off)
+		return 0, errors.New("server suddenly stopped supporting range requests")
 	}
+	return readPartial(resp, p, off)
+}
 
+// readPartial reads the body of a 206 response to a request for len(p) bytes
+// at off.
+func readPartial(resp *http.Response, p []byte, off int64) (n int, err error) {
 	contentRange := resp.Header.Get("Content-Range")
 	if contentRange == "" {
 		return 0, errors.New("no content-range header in partial response")
@@ -191,39 +233,49 @@ func (ra *HTTPReaderAt) readAt(p []byte, off int64, initialize bool) (int, error
 	if err != nil {
 		return 0, fmt.Errorf("http request: %w", err)
 	}
-	if first != reqFirst || last > reqLast {
+	reqLast := off + int64(len(p)) - 1
+	if first != off || last > reqLast {
 		return 0, fmt.Errorf(
 			"received different range than requested (req=%d-%d, resp=%d-%d)",
-			reqFirst, reqLast, first, last)
+			off, reqLast, first, last)
 	}
-	if resp.ContentLength != -1 && resp.ContentLength != last-first+1 {
+	length := last - first + 1
+	if resp.ContentLength != -1 && resp.ContentLength != length {
 		return 0, errors.New("content-length mismatch in http response")
 	}
 
-	n, err := io.ReadFull(resp.Body, p)
-	if err != nil {
-		if errors.Is(err, io.ErrUnexpectedEOF) {
-			err = io.EOF
-		}
-		return n, err
-	}
-
-	if err == nil && returnErr != nil {
-		err = returnErr
+	n, err = io.ReadFull(resp.Body, p[:length])
+	if err == io.EOF {
+		// io.EOF would falsely indicate the end of the file.
+		err = io.ErrUnexpectedEOF
 	}
 	return n, err
 }
 
-func (ra *HTTPReaderAt) copyReq() *http.Request {
-	out := *ra.req
+func (ra *HTTPReaderAt) get(ctx context.Context, first, last int64) (*http.Response, error) {
+	req := ra.copyReq(ctx)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", first, last))
+
+	resp, err := ra.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http request: %w", err)
+	}
+	return resp, nil
+}
+
+func statusError(resp *http.Response) error {
+	return fmt.Errorf("http request error: %s", resp.Status)
+}
+
+func (ra *HTTPReaderAt) copyReq(ctx context.Context) *http.Request {
+	out := ra.req.Clone(ctx)
 	out.Body = nil
+	out.GetBody = nil
 	out.ContentLength = 0
-	out.Header = ra.req.Header.Clone()
 	if out.Header == nil {
 		out.Header = make(http.Header)
 	}
-
-	return &out
+	return out
 }
 
 func (ra *HTTPReaderAt) validate(resp *http.Response) (err error) {

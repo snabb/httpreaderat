@@ -12,12 +12,17 @@ import (
 // read back with ReadAt. A Store must be Closed to free up the space when
 // it is no longer needed. A Store can be reused by filling it with new
 // data. ReadFrom is not safe to be called concurrently. ReadAt is safe
-// for concurrent use.
+// for concurrent use. ReadAt must return an error if the Store has not been
+// filled or it has been closed.
 type Store interface {
 	io.ReaderFrom
 	io.ReaderAt
 	io.Closer
 }
+
+// ErrStoreNoData error is returned when reading from a Store which has not
+// been filled or which has been closed.
+var ErrStoreNoData = errors.New("store has no data")
 
 // NewDefaultStore creates a Store with default settings. It buffers up to
 // 1 MB in memory and if that is exceeded, up to 1 GB to a temporary file.
@@ -37,11 +42,12 @@ type StoreFile struct {
 
 var _ Store = (*StoreFile)(nil)
 
+// NewStoreFile creates a new StoreFile.
 func NewStoreFile() *StoreFile {
 	return &StoreFile{}
 }
 
-// Read and store the contents of r to a temporary file. Previous contents
+// ReadFrom stores the contents of r to a temporary file. Previous contents
 // (if any) are erased. Can not be called concurrently.
 func (s *StoreFile) ReadFrom(r io.Reader) (n int64, err error) {
 	if s.tmpfile != nil {
@@ -56,13 +62,13 @@ func (s *StoreFile) ReadFrom(r io.Reader) (n int64, err error) {
 	return n, err
 }
 
-// ReadAt reads len(b) bytes from the Store starting at byte offset off. It
+// ReadAt reads len(p) bytes from the Store starting at byte offset off. It
 // returns the number of bytes read and the error, if any. ReadAt always
-// returns a non-nil error when n < len(b). At end of file, that error is
+// returns a non-nil error when n < len(p). At end of file, that error is
 // io.EOF. It is safe for concurrent use.
 func (s *StoreFile) ReadAt(p []byte, off int64) (n int, err error) {
 	if s.tmpfile == nil {
-		return 0, nil
+		return 0, ErrStoreNoData
 	}
 	return s.tmpfile.ReadAt(p, off)
 }
@@ -98,11 +104,12 @@ type StoreMemory struct {
 
 var _ Store = (*StoreMemory)(nil)
 
+// NewStoreMemory creates a new StoreMemory.
 func NewStoreMemory() *StoreMemory {
 	return &StoreMemory{}
 }
 
-// Read and store the contents of r to a memory buffer. Previous contents
+// ReadFrom stores the contents of r to a memory buffer. Previous contents
 // (if any) are erased.
 func (s *StoreMemory) ReadFrom(r io.Reader) (n int64, err error) {
 	var buf bytes.Buffer
@@ -112,13 +119,13 @@ func (s *StoreMemory) ReadFrom(r io.Reader) (n int64, err error) {
 	return n, err
 }
 
-// ReadAt reads len(b) bytes from the Store starting at byte offset off. It
+// ReadAt reads len(p) bytes from the Store starting at byte offset off. It
 // returns the number of bytes read and the error, if any. ReadAt always
-// returns a non-nil error when n < len(b). At end of file, that error is
+// returns a non-nil error when n < len(p). At end of file, that error is
 // io.EOF. It is safe for concurrent use.
 func (s *StoreMemory) ReadAt(p []byte, off int64) (n int, err error) {
 	if s.rdr == nil {
-		return 0, nil
+		return 0, ErrStoreNoData
 	}
 	return s.rdr.ReadAt(p, off)
 }
@@ -162,7 +169,7 @@ func NewLimitedStore(primary Store, limit int64, secondary Store) *LimitedStore 
 	}
 }
 
-// Store the contents of r to the primary store. If the size limit is
+// ReadFrom stores the contents of r to the primary store. If the size limit is
 // reached, fall back to the secondary store or return ErrStoreLimit
 // if secondary store is nil.
 func (s *LimitedStore) ReadFrom(r io.Reader) (n int64, err error) {
@@ -204,13 +211,16 @@ func (s *LimitedStore) ReadFrom(r io.Reader) (n int64, err error) {
 	return n, err
 }
 
+// ReadAt reads from the store that is currently in use. It is safe for
+// concurrent use.
 func (s *LimitedStore) ReadAt(p []byte, off int64) (n int, err error) {
 	if s.s == nil {
-		return 0, nil
+		return 0, ErrStoreNoData
 	}
 	return s.s.ReadAt(p, off)
 }
 
+// Close closes the store that is currently in use.
 func (s *LimitedStore) Close() error {
 	if s.s == nil {
 		return nil
